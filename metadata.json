@@ -1,6 +1,6 @@
 {
-  "name": "LeadGenius AI Scraper 2.0 (Local-Ready)",
-  "description": "An AI-powered lead extraction tool. This version is configured to talk to a local Ollama instance for zero-fee processing.",
+  "name": "LeadGenius AI Scraper 2.0 (Self-Hosted)",
+  "description": "An AI-powered lead extraction tool. This version is configured to use a local LLM server (LM Studio/OpenAI-compatible) for zero-fee private processing.",
   "requestFramePermissions": [
     "camera"
   ]

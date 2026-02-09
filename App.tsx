@@ -5,8 +5,11 @@ import {
   ArrowRight, Briefcase, Tag, Hash, GripVertical, Info, Trash2, RotateCcw, 
   CopyCheck, Loader2, User as UserIcon, Lock, Eye, EyeOff, AlertCircle, 
   UploadCloud, Filter, ShieldCheck, Users, BarChart3, Activity, ShieldAlert, 
-  Sun, Moon, Globe, KeyRound, Shield, Terminal, Loader
+  Sun, Moon, Globe, KeyRound, Shield, Terminal, Loader, AlertTriangle, FileText,
+  Download
 } from 'lucide-react';
+import * as pdfjsLib from 'pdfjs-dist';
+import * as XLSX from 'xlsx';
 import { Lead, ExtractionStats, User as UserType, UserPreferences, UserPermissions } from './types';
 import { StatCards } from './components/StatCards';
 import { LeadTable } from './components/LeadTable';
@@ -14,6 +17,9 @@ import { DuplicateReviewModal } from './components/DuplicateReviewModal';
 import { CameraCapture } from './components/CameraCapture';
 import { AdminPanel } from './components/AdminPanel';
 import { scrapeWebLeads, extractFromImage } from './services/geminiService';
+
+// Setup PDF.js worker
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://esm.sh/pdfjs-dist@4.0.379/build/pdf.worker.mjs';
 
 export type SortKey = 'name' | 'email' | 'phone' | 'extractedAt' | 'industry';
 export type SortDirection = 'asc' | 'desc';
@@ -68,8 +74,11 @@ const App: React.FC = () => {
   
   const [isScraping, setIsScraping] = useState(false);
   const [scrapeStatus, setScrapeStatus] = useState('');
+  const [scrapeError, setScrapeError] = useState<string | null>(null);
+  
   const [isScanning, setIsScanning] = useState(false);
   const [scanStatus, setScanStatus] = useState('');
+  const [scanError, setScanError] = useState<string | null>(null);
   const [scanProgress, setScanProgress] = useState({ current: 0, total: 0 });
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -353,19 +362,54 @@ const App: React.FC = () => {
     e.preventDefault();
     if (!searchQuery || !currentUser?.permissions.canScrape) return;
     setIsScraping(true);
-    setScrapeStatus(`Scraping ${searchQuery}...`);
+    setScrapeError(null);
+    setScrapeStatus(`Querying Local Node for "${searchQuery}"...`);
+    
     try {
       const rawLeads = await scrapeWebLeads(searchQuery, prefs);
-      handleIncomingLeads(rawLeads);
-      setScrapeStatus(`Found ${rawLeads.length} leads!`);
-      setTimeout(() => { setIsScraping(false); setSearchQuery(''); setScrapeStatus(''); setActiveTab('dashboard'); }, 2000);
-    } catch (err) { setIsScraping(false); }
+      if (rawLeads.length > 0) {
+        handleIncomingLeads(rawLeads);
+        setScrapeStatus(`Success! Found ${rawLeads.length} leads.`);
+        setTimeout(() => { 
+          setIsScraping(false); 
+          setSearchQuery(''); 
+          setActiveTab('dashboard'); 
+        }, 1500);
+      } else {
+        setScrapeStatus("No leads found. Model returned empty data.");
+        setTimeout(() => setIsScraping(false), 2500);
+      }
+    } catch (err: any) { 
+      setScrapeError(err.message || "Failed to communicate with Local AI server.");
+      setIsScraping(false);
+    }
+  };
+
+  const convertPdfToImage = async (file: File): Promise<{ base64: string, type: string }> => {
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+    const page = await pdf.getPage(1); 
+    
+    const viewport = page.getViewport({ scale: 2.0 }); 
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    
+    if (!context) throw new Error("Could not initialize canvas context.");
+    
+    canvas.height = viewport.height;
+    canvas.width = viewport.width;
+
+    await page.render({ canvasContext: context, viewport, canvas }).promise;
+    
+    const base64 = canvas.toDataURL('image/jpeg', 0.9).split(',')[1];
+    return { base64, type: 'image/jpeg' };
   };
 
   const processFiles = async (files: File[]) => {
     if (!files?.length || !currentUser?.permissions.canScan) return;
     
     setIsScanning(true);
+    setScanError(null);
     setScanProgress({ current: 0, total: files.length });
     
     const extractedLeads: Lead[] = [];
@@ -373,33 +417,47 @@ const App: React.FC = () => {
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       setScanProgress(prev => ({ ...prev, current: i + 1 }));
-      setScanStatus(`Processing Card ${i + 1} of ${files.length}...`);
+      setScanStatus(`Processing Item ${i + 1} of ${files.length}...`);
       
       try {
-        const reader = new FileReader();
-        const b64Data: string = await new Promise((res, rej) => {
-          reader.onload = () => res((reader.result as string).split(',')[1]);
-          reader.onerror = () => rej(new Error("Failed to read file"));
-          reader.readAsDataURL(file);
-        });
+        let b64Data: string;
+        let mimeType: string;
+
+        if (file.type === 'application/pdf') {
+          setScanStatus(`Converting PDF to Image (Item ${i + 1})...`);
+          const converted = await convertPdfToImage(file);
+          b64Data = converted.base64;
+          mimeType = converted.type;
+        } else {
+          mimeType = file.type;
+          const reader = new FileReader();
+          b64Data = await new Promise((res, rej) => {
+            reader.onload = () => res((reader.result as string).split(',')[1]);
+            reader.onerror = () => rej(new Error("Failed to read image file."));
+            reader.readAsDataURL(file);
+          });
+        }
         
-        const lead = await extractFromImage(b64Data, file.type, prefs);
+        const lead = await extractFromImage(b64Data, mimeType, prefs);
         if (lead) extractedLeads.push(lead);
-      } catch (err) {
-        console.error("Extraction error for file:", file.name, err);
+      } catch (err: any) {
+        setScanError(`Error on item ${i + 1}: ${err.message}`);
+        break; 
       }
     }
 
-    // Pass the collected leads to the duplicate/merger logic
-    handleIncomingLeads(extractedLeads);
-    
-    setScanStatus(`Extraction Complete!`);
-    setTimeout(() => { 
-      setIsScanning(false); 
-      setScanStatus(''); 
-      setActiveTab('dashboard'); 
-      setIsCameraActive(false);
-    }, 1500);
+    if (extractedLeads.length > 0) {
+      handleIncomingLeads(extractedLeads);
+      setScanStatus(`Complete! Extracted ${extractedLeads.length} leads.`);
+      setTimeout(() => { 
+        setIsScanning(false); 
+        setActiveTab('dashboard'); 
+        setIsCameraActive(false);
+      }, 1500);
+    } else if (!scanError) {
+      setIsScanning(false);
+      setScanStatus("No lead data could be extracted.");
+    }
   };
 
   const handleResolveConflict = (id: string, action: 'skip' | 'update' | 'add_new', updatedData?: Partial<Lead>) => {
@@ -412,7 +470,6 @@ const App: React.FC = () => {
       }
     }
     
-    // Efficiently remove handled conflict and close modal if empty
     setPendingReview(prev => {
       const next = prev.filter(c => c.newLead.id !== id);
       if (next.length === 0) setShowReviewModal(false);
@@ -420,7 +477,35 @@ const App: React.FC = () => {
     });
   };
 
-  // Auth Screen Logic
+  const handleExportToExcel = () => {
+    if (!currentUser?.permissions.canExport || leads.length === 0) return;
+    
+    // Export either selected leads or all filtered leads
+    const dataToExport = selectedIds.size > 0 
+      ? leads.filter(l => selectedIds.has(l.id))
+      : filteredAndSortedLeads;
+
+    const worksheetData = dataToExport.map(lead => ({
+      Name: lead.name,
+      Email: lead.email,
+      Phone: lead.phone,
+      Address: lead.address,
+      Website: lead.website,
+      Industry: lead.industry,
+      Source: lead.source,
+      ExtractedAt: new Date(lead.extractedAt).toLocaleString(),
+      Notes: lead.notes || ''
+    }));
+
+    const worksheet = XLSX.utils.json_to_sheet(worksheetData);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Leads");
+    
+    // Generate filename with timestamp
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    XLSX.writeFile(workbook, `LeadGenius_Export_${timestamp}.xlsx`);
+  };
+
   if (!currentUser) {
     const isSpecialLogin = isAdminLoginView || isForgotPassView;
     return (
@@ -448,7 +533,7 @@ const App: React.FC = () => {
               {isAdminLoginView ? 'Root Access' : 'LeadGenius'}
             </h1>
             <p className={`${darkMode ? 'text-slate-400' : 'text-slate-500'} font-medium text-sm`}>
-              {isAdminLoginView ? 'Secure Command Terminal' : 'SaaS Lead Generation, Reimagined.'}
+              {isAdminLoginView ? 'Secure Command Terminal' : 'Self-Hosted AI Lead Generation.'}
             </p>
           </div>
 
@@ -671,20 +756,31 @@ const App: React.FC = () => {
           <div>
             <h1 className="text-3xl lg:text-4xl font-black tracking-tight">
               {activeTab === 'dashboard' && 'Lead Universe'}
-              {activeTab === 'scrape' && 'Deep-Web Intelligence'}
-              {activeTab === 'scan' && 'Optical Data Extraction'}
+              {activeTab === 'scrape' && 'Local AI Intelligence'}
+              {activeTab === 'scan' && 'Local Vision Extraction'}
               {activeTab === 'settings' && 'Precision Tuning'}
               {activeTab === 'admin' && 'Central Command'}
             </h1>
             <p className="text-slate-500 font-medium mt-1">
               {activeTab === 'dashboard' && `Managing ${leads.length} high-intent records.`}
-              {activeTab === 'scrape' && 'Automated business discovery using Gemini 3.'}
+              {activeTab === 'scrape' && 'Self-hosted business discovery using Local Node.'}
             </p>
           </div>
           {activeTab === 'dashboard' && (
-            <div className="relative group">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 group-focus-within:text-blue-500 transition-colors" />
-              <input type="text" placeholder="Global search..." value={tableFilter} onChange={(e) => setTableFilter(e.target.value)} className={`pl-12 pr-6 py-3.5 border rounded-2xl text-sm font-bold outline-none transition-all w-full md:w-80 ${darkMode ? 'bg-slate-900 border-white/10 focus:ring-4 focus:ring-blue-500/10 focus:border-blue-500/40' : 'bg-white border-slate-200 focus:ring-4 focus:ring-blue-500/10 focus:border-blue-500/20'}`} />
+            <div className="flex flex-col sm:flex-row gap-4">
+              {currentUser?.permissions.canExport && leads.length > 0 && (
+                <button 
+                  onClick={handleExportToExcel}
+                  className={`flex items-center justify-center space-x-2 px-6 py-3.5 rounded-2xl font-black text-xs uppercase tracking-widest transition-all ${darkMode ? 'bg-emerald-600 text-white hover:bg-emerald-500' : 'bg-emerald-500 text-white hover:bg-emerald-600'} shadow-lg shadow-emerald-500/20`}
+                >
+                  <Download className="w-4 h-4" />
+                  <span>{selectedIds.size > 0 ? `Export (${selectedIds.size})` : 'Export All'}</span>
+                </button>
+              )}
+              <div className="relative group">
+                <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 group-focus-within:text-blue-500 transition-colors" />
+                <input type="text" placeholder="Global search..." value={tableFilter} onChange={(e) => setTableFilter(e.target.value)} className={`pl-12 pr-6 py-3.5 border rounded-2xl text-sm font-bold outline-none transition-all w-full md:w-80 ${darkMode ? 'bg-slate-900 border-white/10 focus:ring-4 focus:ring-blue-500/10 focus:border-blue-500/40' : 'bg-white border-slate-200 focus:ring-4 focus:ring-blue-500/10 focus:border-blue-500/20'}`} />
+              </div>
             </div>
           )}
         </header>
@@ -719,12 +815,24 @@ const App: React.FC = () => {
                 <div className="w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mb-6" />
                 <p className="text-xl font-black">{scrapeStatus}</p>
               </div>}
+              
+              {scrapeError && (
+                <div className="mb-6 p-6 bg-red-500/10 border border-red-500/20 rounded-3xl animate-in shake duration-500">
+                   <div className="flex items-center space-x-3 text-red-500 mb-2">
+                     <AlertTriangle className="w-5 h-5" />
+                     <h4 className="font-black text-sm uppercase tracking-widest">Inference Error</h4>
+                   </div>
+                   <p className="text-xs text-red-400 font-medium leading-relaxed">{scrapeError}</p>
+                   <button onClick={() => setScrapeError(null)} className="mt-4 px-4 py-1.5 bg-red-500 text-white rounded-lg text-[10px] font-black uppercase tracking-widest">Acknowledge</button>
+                </div>
+              )}
+
               <div className="text-center mb-10">
                 <div className="w-16 h-16 bg-blue-100 dark:bg-blue-500/10 rounded-2xl flex items-center justify-center mx-auto mb-4 text-blue-600">
                   <Globe className="w-8 h-8" />
                 </div>
-                <h2 className="text-2xl font-black">AI Lead Discovery</h2>
-                <p className="text-slate-500 font-medium">Define your target, Gemini does the rest.</p>
+                <h2 className="text-2xl font-black">Local Node Lead Gen</h2>
+                <p className="text-slate-500 font-medium">Querying your private LLM infrastructure.</p>
               </div>
               <form onSubmit={handleWebScrape} className="space-y-6">
                 <div className="relative">
@@ -732,7 +840,7 @@ const App: React.FC = () => {
                   <input type="text" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="e.g. Design Studios in Nairobi" className={`w-full pl-14 pr-6 py-5 rounded-3xl text-lg font-bold outline-none border transition-all ${darkMode ? 'bg-white/5 border-white/10 focus:border-blue-500' : 'bg-slate-50 border-slate-200 focus:border-blue-500'}`} required />
                 </div>
                 <button type="submit" disabled={isScraping} className="w-full bg-gradient-to-r from-blue-600 to-indigo-600 hover:scale-[1.02] active:scale-95 text-white font-black py-5 rounded-3xl transition-all shadow-xl shadow-blue-500/20 flex items-center justify-center space-x-3 text-lg">
-                  <span>Analyze & Extract</span> <ArrowRight className="w-6 h-6" />
+                  <span>Inference & Structuring</span> <ArrowRight className="w-6 h-6" />
                 </button>
               </form>
             </div>
@@ -746,10 +854,10 @@ const App: React.FC = () => {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-8 py-12">
                 <div className={`p-12 rounded-[3rem] border-2 border-dashed flex flex-col items-center text-center group cursor-pointer transition-all hover:bg-blue-500/5 hover:border-blue-500/40 ${darkMode ? 'border-white/10 bg-white/5' : 'border-slate-200 bg-white'}`} onClick={() => document.getElementById('file-upload')?.click()}>
-                  <input type="file" id="file-upload" className="hidden" accept="image/*" onChange={(e) => e.target.files && processFiles(Array.from(e.target.files))} multiple />
+                  <input type="file" id="file-upload" className="hidden" accept="image/*,.pdf" onChange={(e) => e.target.files && processFiles(Array.from(e.target.files))} multiple />
                   <div className="w-20 h-20 bg-blue-100 dark:bg-blue-500/10 rounded-3xl flex items-center justify-center mb-6 transition-transform group-hover:scale-110"><UploadCloud className="w-10 h-10 text-blue-600" /></div>
                   <h3 className="text-xl font-black">Bulk Document Upload</h3>
-                  <p className="text-slate-500 text-sm mt-2">Process thousands of cards in seconds.</p>
+                  <p className="text-slate-500 text-sm mt-2">Process PDFs & Images via Local Node.</p>
                 </div>
                 <div className={`p-12 rounded-[3rem] border-2 border-dashed flex flex-col items-center text-center group cursor-pointer transition-all hover:bg-indigo-500/5 hover:border-indigo-500/40 ${darkMode ? 'border-white/10 bg-white/5' : 'border-slate-200 bg-white'}`} onClick={() => setIsCameraActive(true)}>
                   <div className="w-20 h-20 bg-indigo-100 dark:bg-indigo-500/10 rounded-3xl flex items-center justify-center mb-6 transition-transform group-hover:scale-110"><Camera className="w-10 h-10 text-indigo-600" /></div>
@@ -759,35 +867,40 @@ const App: React.FC = () => {
               </div>
             )}
             
-            {/* Sequential Processing Progress Overlay */}
-            {isScanning && (
+            {(isScanning || scanError) && (
               <div className="fixed inset-0 z-[100] bg-slate-900/80 backdrop-blur-xl flex flex-col items-center justify-center p-8 text-center animate-in fade-in duration-300">
-                <div className="relative mb-8">
-                  <div className="w-40 h-40 border-[10px] border-white/10 rounded-full" />
-                  <div 
-                    className="absolute inset-0 border-[10px] border-blue-500 rounded-full" 
-                    style={{ 
-                      clipPath: `polygon(50% 50%, 50% 0%, ${50 + 50 * Math.sin(2 * Math.PI * (scanProgress.current / scanProgress.total))}% ${50 - 50 * Math.cos(2 * Math.PI * (scanProgress.current / scanProgress.total))}% )`,
-                      transition: 'all 0.5s cubic-bezier(0.4, 0, 0.2, 1)'
-                    }} 
-                  />
-                  <div className="absolute inset-0 flex flex-col items-center justify-center">
-                    <span className="text-4xl font-black text-white">{Math.round((scanProgress.current / scanProgress.total) * 100)}%</span>
-                    <span className="text-[10px] font-black text-blue-400 uppercase tracking-widest mt-1">{scanProgress.current}/{scanProgress.total}</span>
+                {scanError ? (
+                  <div className="max-w-md w-full p-10 bg-slate-900 border border-red-500/30 rounded-[3rem] space-y-6">
+                    <div className="w-16 h-16 bg-red-500/10 border border-red-500/30 rounded-2xl flex items-center justify-center text-red-500 mx-auto">
+                      <AlertTriangle className="w-8 h-8" />
+                    </div>
+                    <h2 className="text-2xl font-black text-white">Extraction Error</h2>
+                    <p className="text-sm text-slate-400 leading-relaxed">{scanError}</p>
+                    <button onClick={() => { setIsScanning(false); setScanError(null); }} className="w-full py-4 bg-white text-slate-900 font-black rounded-2xl uppercase tracking-widest text-xs">Acknowledge</button>
                   </div>
-                </div>
-                <h2 className="text-3xl font-black text-white mb-3 tracking-tight">{scanStatus}</h2>
-                <div className="flex items-center space-x-2 px-4 py-2 bg-blue-500/20 border border-blue-500/30 rounded-full">
-                  <Loader className="w-4 h-4 text-blue-400 animate-spin" />
-                  <span className="text-blue-400 font-black uppercase tracking-[0.2em] text-[10px]">Gemini AI Vision Active</span>
-                </div>
-                
-                <div className="mt-12 w-full max-w-sm h-1.5 bg-white/10 rounded-full overflow-hidden">
-                  <div 
-                    className="h-full bg-gradient-to-r from-blue-600 to-indigo-600 transition-all duration-700 ease-in-out" 
-                    style={{ width: `${(scanProgress.current / scanProgress.total) * 100}%` }}
-                  />
-                </div>
+                ) : (
+                  <>
+                    <div className="relative mb-8">
+                      <div className="w-40 h-40 border-[10px] border-white/10 rounded-full" />
+                      <div 
+                        className="absolute inset-0 border-[10px] border-blue-500 rounded-full" 
+                        style={{ 
+                          clipPath: `polygon(50% 50%, 50% 0%, ${50 + 50 * Math.sin(2 * Math.PI * (scanProgress.current / scanProgress.total))}% ${50 - 50 * Math.cos(2 * Math.PI * (scanProgress.current / scanProgress.total))}% )`,
+                          transition: 'all 0.5s cubic-bezier(0.4, 0, 0.2, 1)'
+                        }} 
+                      />
+                      <div className="absolute inset-0 flex flex-col items-center justify-center">
+                        <span className="text-4xl font-black text-white">{Math.round((scanProgress.current / scanProgress.total) * 100)}%</span>
+                        <span className="text-[10px] font-black text-blue-400 uppercase tracking-widest mt-1">{scanProgress.current}/{scanProgress.total}</span>
+                      </div>
+                    </div>
+                    <h2 className="text-3xl font-black text-white mb-3 tracking-tight">{scanStatus}</h2>
+                    <div className="flex items-center space-x-2 px-4 py-2 bg-blue-500/20 border border-blue-500/30 rounded-full">
+                      <Loader className="w-4 h-4 text-blue-400 animate-spin" />
+                      <span className="text-blue-400 font-black uppercase tracking-[0.2em] text-[10px]">Local Inference Active</span>
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>

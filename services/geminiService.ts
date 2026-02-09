@@ -1,131 +1,184 @@
 
-import { GoogleGenAI, Type } from "@google/genai";
 import { Lead, UserPreferences } from "../types";
 
 /**
- * GEMINI API CONFIGURATION
- * The application uses Gemini 3 Flash for optimized lead extraction and discovery.
- * API Key is retrieved from environment variables.
+ * LOCAL AI CONFIGURATION
  */
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+const getSystemConfig = () => {
+  const saved = localStorage.getItem('system_settings');
+  if (saved) {
+    try {
+      return JSON.parse(saved);
+    } catch (e) {
+      console.error("Settings parse error", e);
+    }
+  }
+  return {
+    serverUrl: "http://192.168.0.103:7860",
+    textModel: "google/gemma-3-4b",
+    visionModel: "google/gemma-3-4b"
+  };
+};
 
 /**
- * Scrapes web leads using Gemini 3 Flash with Google Search grounding.
+ * HELPER: Aggressively extracts JSON from a string
  */
-export const scrapeWebLeads = async (query: string, prefs?: UserPreferences): Promise<Lead[]> => {
-  const searchLocation = prefs?.targetLocation ? ` in ${prefs.targetLocation}` : "";
-  const categories = prefs?.industries.join(', ') || "Business";
+function extractJSON(str: string) {
+  if (!str) return null;
+  let cleaned = str.trim();
+  
+  try {
+    return JSON.parse(cleaned);
+  } catch (e) {
+    const markdownMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+    if (markdownMatch && markdownMatch[1]) {
+      try { return JSON.parse(markdownMatch[1].trim()); } catch (e2) {}
+    }
+    const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
+    if (arrayMatch) {
+      try { return JSON.parse(arrayMatch[0]); } catch (e3) {}
+    }
+    const objectMatch = cleaned.match(/\{[\s\S]*\}/);
+    if (objectMatch) {
+      try { return JSON.parse(objectMatch[0]); } catch (e4) {}
+    }
+  }
+  return null;
+}
 
-  // Using gemini-3-flash-preview for intelligence-driven discovery
-  const response = await ai.models.generateContent({
-    model: 'gemini-3-flash-preview',
-    contents: `Find 10 realistic business leads for the search: "${query}${searchLocation}". 
-               Target industry categories: ${categories}. 
-               Return a JSON array of objects with these keys: 
-               name, email, phone, address, website, industry, notes.`,
-    config: {
-      // Enable Google Search grounding for real-time web data discovery
-      tools: [{ googleSearch: {} }],
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            name: { type: Type.STRING },
-            email: { type: Type.STRING },
-            phone: { type: Type.STRING },
-            address: { type: Type.STRING },
-            website: { type: Type.STRING },
-            industry: { type: Type.STRING },
-            notes: { type: Type.STRING },
-          },
-          required: ["name", "industry"],
-        },
-      },
-    },
-  });
+/**
+ * Generic caller for local OpenAI-compatible API
+ */
+async function callLocalAI(messages: any[], taskType: 'text' | 'vision' = 'text') {
+  const config = getSystemConfig();
+  const baseUrl = config.serverUrl.replace(/\/$/, '');
+  const url = `${baseUrl}/v1/chat/completions`;
+
+  const modelToUse = taskType === 'vision' ? config.visionModel : config.textModel;
+
+  const payload: any = {
+    model: modelToUse,
+    messages: messages,
+    temperature: 0.1,
+    max_tokens: 2000
+  };
+
+  (window as any).lastAIPayload = payload;
 
   try {
-    const text = response.text || "[]";
-    const data = JSON.parse(text);
-    
-    // Extract grounding URLs to comply with attribution requirements
-    const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-    const sourceLinks = groundingChunks
-      .map(chunk => chunk.web?.uri)
-      .filter(Boolean) as string[];
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    });
 
-    return data.map((item: any) => ({
+    if (!response.ok) {
+      const errorData = await response.json().catch(() => ({ error: "Unknown Server Error" }));
+      const msg = errorData?.error?.message || errorData?.error || JSON.stringify(errorData) || response.statusText;
+      throw new Error(`Server ${response.status}: ${msg}`);
+    }
+
+    const data = await response.json();
+    const content = data.choices?.[0]?.message?.content || "";
+    
+    (window as any).lastAIResponse = content;
+    
+    return content;
+  } catch (error: any) {
+    console.error(`[Local AI] ${taskType.toUpperCase()} Request Failed:`, error);
+    throw error;
+  }
+}
+
+/**
+ * Scrapes web leads using the Local LLM.
+ */
+export const scrapeWebLeads = async (query: string, prefs?: UserPreferences): Promise<Lead[]> => {
+  const industries = prefs?.industries.join(', ') || "Business";
+  const location = prefs?.targetLocation || "Global";
+
+  const prompt = `Task: Generate a raw JSON array of 10 lead records for the query: "${query}".
+Location context: ${location}
+Focus industries: ${industries}
+
+Rules:
+1. Output ONLY a valid JSON array. 
+2. No conversational text.
+3. Each object must have: name, email, phone, address, website, industry, notes.`;
+
+  try {
+    const content = await callLocalAI([
+      { role: "system", content: "You are a JSON-only data generator. You never speak, you only output JSON arrays." },
+      { role: "user", content: prompt }
+    ], 'text');
+
+    const data = extractJSON(content);
+    const leadsArray = Array.isArray(data) ? data : (data?.leads || []);
+
+    if (!leadsArray.length) return [];
+
+    return leadsArray.map((item: any) => ({
       ...item,
       id: crypto.randomUUID(),
       source: 'web',
+      name: item.name || "Unnamed Entity",
+      industry: item.industry || industries.split(',')[0],
       extractedAt: new Date().toISOString(),
-      // Include search sources in the notes if available
-      notes: `${item.notes || ''}${sourceLinks.length > 0 ? `\n\nVerified Sources:\n${sourceLinks.join('\n')}` : ''}`.trim(),
-      avatarUrl: `https://picsum.photos/seed/${encodeURIComponent(item.name || 'lead')}/200`
+      avatarUrl: `https://picsum.photos/seed/${encodeURIComponent(item.name || Math.random().toString())}/200`
     }));
   } catch (error) {
-    console.error("Gemini Scrape Error:", error);
-    return [];
+    throw error;
   }
 };
 
 /**
- * Extracts lead data from business card images using Gemini 3 Flash Vision.
+ * Extracts lead data from business card images using Local Vision LLM.
  */
 export const extractFromImage = async (base64Data: string, mimeType: string, prefs?: UserPreferences): Promise<Lead | null> => {
-  const categories = prefs?.industries.join(', ') || "General";
+  const industries = prefs?.industries.join(', ') || "General";
 
-  const imagePart = {
-    inlineData: {
-      data: base64Data,
-      mimeType: mimeType,
-    },
-  };
+  // Ensure base64 is clean (some local servers fail if it has newlines or is double-encoded)
+  const cleanBase64 = base64Data.replace(/\s/g, '');
+  const dataUrl = `data:${mimeType};base64,${cleanBase64}`;
 
-  const textPart = {
-    text: `Perform high-precision OCR and entity extraction on this business card image. 
-           Classify the business into one of these industries: ${categories}.
-           Return a JSON object containing: name, email, phone, address, website, industry, and a brief note about the card's content.`,
-  };
-
-  const response = await ai.models.generateContent({
-    model: 'gemini-3-flash-preview',
-    contents: { parts: [imagePart, textPart] },
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          name: { type: Type.STRING },
-          email: { type: Type.STRING },
-          phone: { type: Type.STRING },
-          address: { type: Type.STRING },
-          website: { type: Type.STRING },
-          industry: { type: Type.STRING },
-          notes: { type: Type.STRING },
+  const messages = [
+    {
+      role: "user",
+      content: [
+        { 
+          type: "text", 
+          text: `Extract business card details into a JSON object with fields: name, email, phone, address, website, industry (from: ${industries}), notes. Only return JSON.` 
         },
-        required: ["name"],
-      },
-    },
-  });
+        {
+          type: "image_url",
+          image_url: { 
+            url: dataUrl 
+          }
+        }
+      ]
+    }
+  ];
 
   try {
-    const text = response.text || "{}";
-    const item = JSON.parse(text);
+    const content = await callLocalAI(messages, 'vision');
+    const item = extractJSON(content);
     
-    if (!item || !item.name) return null;
+    if (!item) return null;
 
     return {
       ...item,
       id: crypto.randomUUID(),
       source: 'card',
+      name: item.name || "Scanned Lead",
+      industry: item.industry || "General",
       extractedAt: new Date().toISOString(),
-      avatarUrl: `https://picsum.photos/seed/${encodeURIComponent(item.name)}/200`
+      avatarUrl: `https://picsum.photos/seed/${encodeURIComponent(item.name || 'card')}/200`
     };
   } catch (error) {
-    console.error("Gemini Vision OCR Error:", error);
-    return null;
+    console.error("Vision Error:", error);
+    throw error;
   }
 };
